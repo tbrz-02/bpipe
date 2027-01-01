@@ -305,7 +305,7 @@ jobs:
           archive-sha256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
 
       - name: Download bpipe binary artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: bpipe-bin-${{ github.sha }}
           path: ${{ runner.temp }}/bpipe-bin
@@ -412,7 +412,7 @@ jobs:
           archive-sha256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
 
       - name: Download bpipe binary artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: bpipe-bin-${{ github.sha }}
           path: ${{ runner.temp }}/bpipe-bin
