@@ -1,0 +1,510 @@
+name: ci
+
+# bpipe CI/CD overlay (v0.0.1) -- replaces the workflows previously nested
+# under bpipe/.github/, where GitHub Actions cannot discover them.
+# This file must live at the repository root: .github/workflows/ci.yml
+# The src/, tests/ and verify.sh layout of the as-published v0.0.1 tree is
+# handled by the locate-project action ('.' if flattened, 'bpipe' as published).
+#
+# Gates (never edit the sealed files to make a gate pass):
+#   static-and-seal-gate       sha256 seal, pure-module scan, YAML/shell syntax
+#   build-and-unit-tests       blood check/lint/test (probed flags), --opt=3 build
+#   oracle-parity-and-rss-gate bash verify.sh (Gates 1-5) + tests/smoke_v3.sh
+#                              + strict < 5.0 MiB RSS and double-run determinism
+#   sanitizer-and-perf-smoke   --asan/--ubsan only if `blood --help` documents
+#                              them, plus synthetic throughput/RSS smoke
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+      - "ci/**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  LC_ALL: C
+
+jobs:
+  static-and-seal-gate:
+    name: static-and-seal-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Locate bpipe project root
+        id: project
+        uses: ./.github/actions/locate-project
+
+      - name: Gate 1 - sealed v2 oracle integrity
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs['project-dir'] }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          sha256sum -c .oracle.sha256
+
+      - name: Gate 2a - pure-module scan (rg, forbidden tokens)
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs['project-dir'] }}
+        run: |
+          set -euo pipefail
+          if ! command -v rg >/dev/null 2>&1; then
+            sudo apt-get update -y
+            sudo apt-get install -y ripgrep
+          fi
+          rg --version | head -n 1
+          # Prompt contract for src/schema.blood + src/core.blood: zero f64, f32,
+          # read_line, std.sys.*, std.os.*, std.net, needs { ... }.
+          # The capitalized effect words are the exact extra tokens verify.sh
+          # Gate 2 scans for; they are case-sensitive on purpose because the
+          # lowercase words in the src/ header comments ("no clock, no
+          # randomness") are prose, not effects.
+          pattern='\bf64\b|\bf32\b|read_line|std[.]sys[.]|std[.]os[.]|std[.]net|needs \{|crypto|tls|Clock|Random'
+          if rg -n --no-heading "$pattern" "$PROJECT_DIR/src/schema.blood" "$PROJECT_DIR/src/core.blood"; then
+            echo "::error::forbidden token in a pure module (src/schema.blood or src/core.blood must stay effect-free)"
+            exit 1
+          fi
+          echo "pure modules clean: no f64/f32/read_line/std.sys/std.os/std.net/needs/crypto/tls/Clock/Random"
+
+      - name: Gate 2b - shell syntax (bash -n) and shellcheck
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs['project-dir'] }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(
+            "$PROJECT_DIR/verify.sh"
+            "$PROJECT_DIR/tests/run_suite.sh"
+            "$PROJECT_DIR/tests/smoke_v3.sh"
+            "$PROJECT_DIR/scripts/bench_100mb.sh"
+            .github/scripts/*.sh
+          )
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::no shell files found to check"
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            echo "bash -n $f"
+            bash -n "$f"
+          done
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update -y
+            sudo apt-get install -y shellcheck
+          fi
+          shellcheck --version | head -n 2
+          shellcheck -S error "${files[@]}"
+          echo "shellcheck -S error: PASS (${#files[@]} files)"
+
+      - name: Gate 2c - workflow YAML syntax
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          yaml_files=(
+            .github/workflows/*.yml
+            .github/actions/*/action.yml
+            .github/dependabot.yml
+          )
+          if [ "${#yaml_files[@]}" -eq 0 ]; then
+            echo "::error::no workflow YAML files found"
+            exit 1
+          fi
+          if command -v yq >/dev/null 2>&1; then
+            for f in "${yaml_files[@]}"; do
+              echo "yq $f"
+              yq '.' "$f" >/dev/null  # implicit eval: works for both mikefarah yq v4 and python yq
+            done
+          elif command -v ruby >/dev/null 2>&1; then
+            for f in "${yaml_files[@]}"; do
+              echo "ruby YAML $f"
+              ruby -ryaml -e 'YAML.load_file(ARGV.fetch(0))' "$f"
+            done
+          elif python3 -c 'import yaml' >/dev/null 2>&1; then
+            for f in "${yaml_files[@]}"; do
+              echo "python YAML $f"
+              python3 -c 'import sys, yaml; yaml.safe_load(open(sys.argv[1], encoding="utf-8"))' "$f"
+            done
+          else
+            echo "::error::no YAML parser available (need yq, ruby, or python3-yaml) to validate workflow syntax"
+            exit 1
+          fi
+          echo "workflow YAML syntax: PASS (${#yaml_files[@]} files)"
+
+      - name: Gate 2d - python syntax of the sealed oracle
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs['project-dir'] }}
+        run: |
+          set -euo pipefail
+          python3 --version
+          python3 -m py_compile "$PROJECT_DIR/tests/ref_oracle.py"
+          echo "tests/ref_oracle.py compiles"
+
+      - name: Gate 2e - repository hygiene (no tracked binaries or secrets)
+        run: |
+          set -euo pipefail
+          if git ls-files | grep -E '(^|/)bin/|\.tar\.gz$|SHA256SUMS\.txt$|(^|/)__pycache__/'; then
+            echo "::error::build output or binaries are tracked in git"
+            exit 1
+          fi
+          if git ls-files | grep -E '(^|/)\.env(\.|$)|\.pem$|\.key$'; then
+            echo "::error::potential secret material is tracked in git"
+            exit 1
+          fi
+          echo "no binaries, archives or secret material tracked"
+
+  build-and-unit-tests:
+    name: build-and-unit-tests
+    needs: static-and-seal-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Locate bpipe project root
+        id: project
+        uses: ./.github/actions/locate-project
+
+      - name: Install pinned Blood toolchain (0.0.28) + Clang 16+
+        uses: ./.github/actions/setup-blood
+        with:
+          version: "0.0.28"
+          archive-sha256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+
+      - name: Probe Blood CLI surface (help text only)
+        id: probe
+        env:
+          PROBE_OUT_DIR: ${{ github.workspace }}/blood-help
+        run: bash .github/scripts/probe-blood-flags.sh
+
+      - name: Re-confirm sealed oracle before compiling anything
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs['project-dir'] }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          sha256sum -c .oracle.sha256
+
+      - name: blood check
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs['project-dir'] }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          blood check
+
+      - name: blood lint
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs['project-dir'] }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          blood lint
+
+      # The v0.0.1 tree proves `blood test --guard=underflow` in its own CI.
+      # `--release` is only added when `blood test --help` documents it (see
+      # probe-blood-flags.sh); otherwise the documented command runs unchanged
+      # and the fallback is echoed into the log and step summary.
+      - name: blood test (release + guard when probed)
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs['project-dir'] }}
+          HAS_RELEASE: ${{ steps.probe.outputs.has_release }}
+          HAS_GUARD: ${{ steps.probe.outputs.has_guard }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          args=(blood test)
+          if [ "$HAS_RELEASE" = "true" ]; then
+            args+=(--release)
+          else
+            echo "NOTE: 'blood test --help' does not document --release in 0.0.28; running the in-repo proven 'blood test --guard=underflow' form"
+          fi
+          if [ "$HAS_GUARD" = "true" ]; then
+            args+=(--guard=underflow)
+          else
+            echo "WARNING: 'blood test --help' does not document --guard; running blood test without it"
+          fi
+          printf 'running:'
+          printf ' %s' "${args[@]}"
+          printf '\n'
+          {
+            echo "### blood test invocation"
+            echo ""
+            echo '```'
+            printf 'blood test'
+            if [ "$HAS_RELEASE" = "true" ]; then printf ' --release'; fi
+            if [ "$HAS_GUARD" = "true" ]; then printf ' --guard=underflow'; fi
+            printf '\n```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+          "${args[@]}"
+
+      - name: Build release binary (--opt=3)
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs['project-dir'] }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          blood build --opt=3 -o bin/bpipe
+          ls -l bin/bpipe
+          file bin/bpipe
+          sha256sum bin/bpipe
+
+      - name: Upload bpipe binary artifact (short-lived)
+        uses: actions/upload-artifact@v4
+        with:
+          name: bpipe-bin-${{ github.sha }}
+          path: ${{ steps.project.outputs['project-dir'] }}/bin/bpipe
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload Blood help-text probe logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bpipe-blood-help-${{ github.sha }}
+          path: blood-help
+          if-no-files-found: warn
+          retention-days: 7
+
+  oracle-parity-and-rss-gate:
+    name: oracle-parity-and-rss-gate
+    needs: build-and-unit-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Locate bpipe project root
+        id: project
+        uses: ./.github/actions/locate-project
+
+      - name: Install pinned Blood toolchain (0.0.28) + Clang 16+
+        uses: ./.github/actions/setup-blood
+        with:
+          version: "0.0.28"
+          archive-sha256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+
+      - name: Download bpipe binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: bpipe-bin-${{ github.sha }}
+          path: ${{ runner.temp }}/bpipe-bin
+
+      - name: Install downloaded binary into the project tree
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs['project-dir'] }}
+          BPIPE_STAGING: ${{ runner.temp }}/bpipe-bin
+        run: |
+          set -euo pipefail
+          found=$(find "$BPIPE_STAGING" -type f -name bpipe | head -n 1)
+          if [ -z "$found" ]; then
+            echo "::error::downloaded artifact contains no bpipe file"
+            find "$BPIPE_STAGING" -type f -print
+            exit 1
+          fi
+          mkdir -p "$PROJECT_DIR/bin"
+          cp "$found" "$PROJECT_DIR/bin/bpipe"
+          chmod +x "$PROJECT_DIR/bin/bpipe"
+          ls -l "$PROJECT_DIR/bin/bpipe"
+          sha256sum "$PROJECT_DIR/bin/bpipe"
+
+      - name: Allow unprivileged user namespaces (best effort, reported)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo sysctl -w kernel.unprivileged_userns_clone=1
+
+      - name: Gates 1-5 - bash verify.sh (sealed v2 parity suite)
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs['project-dir'] }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          bash verify.sh 2>&1 | tee "$GITHUB_WORKSPACE/verification.log"
+
+      - name: v3 feature smoke - bash tests/smoke_v3.sh
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs['project-dir'] }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          bash tests/smoke_v3.sh 2>&1 | tee "$GITHUB_WORKSPACE/smoke_v3.log"
+
+      # verify.sh Gate 5 budgets < 64 MiB on 10k rows; this lane enforces the
+      # stricter production budget from scripts/bench_100mb.sh (strictly
+      # < 5.0 MiB) on a larger synthetic stream, on both input lanes, and
+      # re-checks double-run determinism outside Gate 4.
+      - name: Strict RSS (< 5.0 MiB) + determinism double-run
+        env:
+          BPIPE_BIN: ${{ github.workspace }}/${{ steps.project.outputs['project-dir'] }}/bin/bpipe
+          ROWS: "200000"
+          RSS_BUDGET_KIB: "5120"
+        run: |
+          set -euo pipefail
+          bash "$GITHUB_WORKSPACE/.github/scripts/perf_smoke.sh" 2>&1 | tee "$GITHUB_WORKSPACE/perf-smoke.log"
+
+      - name: Publish gate summary
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "### oracle parity and RSS gate"
+            echo ""
+            echo '```'
+            if [ -f verification.log ]; then grep -E '^(GATE[1-5] |GATE5 avg_sec=|guard=|RESULT:)' verification.log; fi
+            if [ -f smoke_v3.log ]; then tail -n 1 smoke_v3.log; fi
+            if [ -f perf-smoke.log ]; then grep -E '^perf_smoke:' perf-smoke.log; fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload verification logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bpipe-oracle-${{ github.sha }}
+          path: |
+            verification.log
+            smoke_v3.log
+            perf-smoke.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  sanitizer-and-perf-smoke:
+    name: sanitizer-and-perf-smoke
+    needs: build-and-unit-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Locate bpipe project root
+        id: project
+        uses: ./.github/actions/locate-project
+
+      - name: Install pinned Blood toolchain (0.0.28) + Clang 16+
+        uses: ./.github/actions/setup-blood
+        with:
+          version: "0.0.28"
+          archive-sha256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+
+      - name: Download bpipe binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: bpipe-bin-${{ github.sha }}
+          path: ${{ runner.temp }}/bpipe-bin
+
+      - name: Install downloaded binary into the project tree
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs['project-dir'] }}
+          BPIPE_STAGING: ${{ runner.temp }}/bpipe-bin
+        run: |
+          set -euo pipefail
+          found=$(find "$BPIPE_STAGING" -type f -name bpipe | head -n 1)
+          if [ -z "$found" ]; then
+            echo "::error::downloaded artifact contains no bpipe file"
+            find "$BPIPE_STAGING" -type f -print
+            exit 1
+          fi
+          mkdir -p "$PROJECT_DIR/bin"
+          cp "$found" "$PROJECT_DIR/bin/bpipe"
+          chmod +x "$PROJECT_DIR/bin/bpipe"
+          ls -l "$PROJECT_DIR/bin/bpipe"
+
+      - name: Probe Blood CLI surface (help text only)
+        id: probe
+        env:
+          PROBE_OUT_DIR: ${{ github.workspace }}/blood-help
+        run: bash .github/scripts/probe-blood-flags.sh
+
+      # Sanitizer flags are passed only when the 0.0.28 help text literally
+      # documents --asan and/or --ubsan (probe step above, logs uploaded
+      # below). When neither is documented this lane does not invent flags:
+      # it records the degradation in the step summary and relies on the
+      # --guard=underflow run in build-and-unit-tests, then still runs the
+      # perf/RSS smoke. Checked addition (the overflow class bpipe can
+      # actually hit) is already enforced by the pure core and its tests.
+      - name: Sanitizer tests (probed --asan/--ubsan only)
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs['project-dir'] }}
+          HAS_ASAN: ${{ steps.probe.outputs.has_asan }}
+          HAS_UBSAN: ${{ steps.probe.outputs.has_ubsan }}
+          HAS_SANITIZE: ${{ steps.probe.outputs.has_sanitize }}
+          HAS_GUARD: ${{ steps.probe.outputs.has_guard }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          sha256sum -c .oracle.sha256
+          if [ "$HAS_ASAN" != "true" ] && [ "$HAS_UBSAN" != "true" ] && [ "$HAS_SANITIZE" != "true" ]; then
+            {
+              echo "### sanitizer lane: degraded (no flags invented)"
+              echo ""
+              echo "Blood 0.0.28 help text documents no \`--asan\` / \`--ubsan\` / \`--sanitize\` flag (see the bpipe-blood-help artifact)."
+              echo "This lane therefore does not pass any sanitizer flag. Coverage for this build comes from"
+              echo "\`blood test --guard=underflow\` in build-and-unit-tests, the sealed parity suite in"
+              echo "oracle-parity-and-rss-gate, and the strict RSS gate below."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "no sanitizer flag documented by blood 0.0.28 help; skipping sanitizer run (see step summary)"
+            exit 0
+          fi
+          args=(blood test)
+          if [ "$HAS_ASAN" = "true" ]; then
+            args+=(--asan)
+          fi
+          if [ "$HAS_UBSAN" = "true" ]; then
+            args+=(--ubsan)
+          fi
+          if [ "$HAS_ASAN" != "true" ] && [ "$HAS_UBSAN" != "true" ] && [ "$HAS_SANITIZE" = "true" ]; then
+            echo "::error::help text mentions a sanitize flag but not --asan/--ubsan; refusing to guess its syntax - inspect the bpipe-blood-help artifact"
+            exit 1
+          fi
+          if [ "$HAS_GUARD" = "true" ]; then
+            args+=(--guard=underflow)
+          fi
+          printf 'running:'
+          printf ' %s' "${args[@]}"
+          printf '\n'
+          "${args[@]}"
+
+      - name: Synthetic NDJSON throughput + memory smoke
+        env:
+          BPIPE_BIN: ${{ github.workspace }}/${{ steps.project.outputs['project-dir'] }}/bin/bpipe
+          ROWS: "500000"
+          RSS_BUDGET_KIB: "5120"
+        run: |
+          set -euo pipefail
+          bash "$GITHUB_WORKSPACE/.github/scripts/perf_smoke.sh" 2>&1 | tee "$GITHUB_WORKSPACE/perf-smoke.log"
+
+      - name: Upload sanitizer and perf logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bpipe-sanitizer-perf-${{ github.sha }}
+          path: |
+            perf-smoke.log
+            blood-help
+          if-no-files-found: warn
+          retention-days: 14

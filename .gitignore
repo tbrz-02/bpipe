@@ -1,0 +1,45 @@
+# Build output — never commit binaries to git history.
+bin/
+dist/
+*.tar.gz
+SHA256SUMS.txt
+
+# Blood toolchain / compiler state (installed per-machine, never vendored).
+.blood/
+.blood-toolchains/
+std-store/
+.build_state
+
+# Profile data from PGO runs (regenerate locally, never vendor).
+*.profraw
+*.profdata
+
+# Python bytecode / test caches.
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local scratch output.
+*.tmp
+*.temp
+*.swp
+*~
+.DS_Store
+Thumbs.db
+coverage/
+*.log
+verification.log
+benchmark.txt
+
+# Local environment files (never commit secrets).
+.env
+.env.*
+*.pem
+!.gitignore
+
+# Editor / IDE state.
+.idea/
+.vscode/

@@ -1,0 +1,697 @@
+namespace bpipe.schema
+
+// bpipe — pure strict-4-key schema and lexical fixed-point parser (D1 + D2).
+// ZERO effects: no host services (stdio, filesystem, network), no clock, no randomness.
+// Allocation of `str`/`Bytes` is heap memory, not an effect.
+
+/// Why a line did not satisfy the strict 4-key record contract (§5, D2).
+@derive(Copy, Eq, Show)
+pub enum Reason {
+    NotAnObject,
+    EmptyObject,
+    UnknownKey,
+    DuplicateKey,
+    MissingField,
+    BadString,
+    EmptyString,
+    BadAmount,
+    BadBool,
+    BadSeparator,
+    TrailingData,
+    BadEscape,
+    UnterminatedString,
+}
+
+/// The failure type of this module (a payload-free, copyable error value).
+@derive(Copy, Eq, Show)
+pub struct SchemaError {
+    reason: Reason,
+}
+
+/// A validated record. `amount_minor` is exact i64 minor units; no binary float ever existed (D1).
+pub struct Record {
+    id: str,
+    category: str,
+    amount_minor: i64,
+    ok: bool,
+}
+
+/// key mapping (A): the four input JSON key names. Defaults are the v2 canonical names; `--key-*`
+/// may remap them. Pure value type: validation lives in `is_valid`, the shell only reports it.
+pub struct Keys {
+    id: str,
+    category: str,
+    amount: str,
+    ok: str,
+}
+
+priv fn Keys.default() -> Keys {
+    Keys { id: "id", category: "category", amount: "amount", ok: "ok" }
+}
+
+/// key mapping (A): every mapped name must be non-empty and pairwise distinct.
+pub fn Keys.is_valid(k: Keys) -> bool {
+    if k.id.len() == 0 || k.category.len() == 0 || k.amount.len() == 0 || k.ok.len() == 0 {
+        return false
+    }
+    if k.id == k.category || k.id == k.amount || k.id == k.ok {
+        return false
+    }
+    if k.category == k.amount || k.category == k.ok || k.amount == k.ok {
+        return false
+    }
+    true
+}
+
+pub fn SchemaError.reason_of(e: SchemaError) -> Reason {
+    e.reason
+}
+
+/// A concrete, human-readable reason for `detail` in the stderr error record (§5).
+pub fn Reason.text(r: Reason) -> str {
+    match r {
+        Reason.NotAnObject => "expected a JSON object",
+        Reason.EmptyObject => "missing keys: id, category, amount, ok",
+        Reason.UnknownKey => "unknown key",
+        Reason.DuplicateKey => "duplicate key",
+        Reason.MissingField => "missing keys",
+        Reason.BadString => "expected a string value",
+        Reason.EmptyString => "string value must not be empty",
+        Reason.BadAmount => "amount is not a fixed-point decimal with at most 2 decimal places",
+        Reason.BadBool => "\"ok\" must be true or false",
+        Reason.BadSeparator => "expected ',' or '}' after a member",
+        Reason.TrailingData => "trailing data after the object",
+        Reason.BadEscape => "invalid string escape",
+        Reason.UnterminatedString => "unterminated string",
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// byte cursor (pure, borrows the line)
+// ---------------------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Cursor {
+    at: u64,
+}
+
+priv fn Cursor.new() -> Cursor {
+    Cursor { at: 0 }
+}
+
+priv fn Cursor.at_end(c: Cursor, d: [u8]) -> bool {
+    c.at >= d.len()
+}
+
+/// The byte at the cursor, or 0 when past the end (0 is never valid JSON structure).
+priv fn Cursor.peek(c: Cursor, d: [u8]) -> u8 {
+    if c.at >= d.len() {
+        0
+    } else {
+        d[c.at]
+    }
+}
+
+priv fn Cursor.skip_ws(mut c: Cursor, d: [u8]) {
+    while !c.at_end(d) {
+        let b = d[c.at]
+        if b == ' ' || b == '\t' {
+            c.at += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn Cursor.advance(mut c: Cursor) {
+    c.at += 1
+}
+
+priv fn hex_value(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        b - '0'
+    } else if b >= 'a' && b <= 'f' {
+        b - 'a' + 10
+    } else if b >= 'A' && b <= 'F' {
+        b - 'A' + 10
+    } else {
+        16
+    }
+}
+
+/// Read one `\uXXXX` escape (already past the `u`) into `out`, joining surrogate pairs.
+priv fn read_unicode_escape(mut c: Cursor, d: [u8], mut out: std.bytes.Bytes) fails { SchemaError } {
+    let high: u32 = read_hex4(mut c, d)?
+    if high >= 55296 && high <= 56319 {
+        if c.peek(d) != '\\' || c.at + 1 >= d.len() || d[c.at + 1] != 'u' {
+            fail SchemaError { reason: .BadEscape }
+        }
+        c.at += 2
+        let low: u32 = read_hex4(mut c, d)?
+        if low < 56320 || low > 57343 {
+            fail SchemaError { reason: .BadEscape }
+        }
+        let joined: u32 = 65536 + ((high - 55296) * 1024) + (low - 56320)
+        let _copied = out.push_scalar(joined)
+    } else if high >= 56320 && high <= 57343 {
+        fail SchemaError { reason: .BadEscape }
+    } else {
+        let _copied = out.push_scalar(high)
+    }
+}
+
+priv fn read_hex4(mut c: Cursor, d: [u8]) -> u32 fails { SchemaError } {
+    if c.at + 4 > d.len() {
+        fail SchemaError { reason: .BadEscape }
+    }
+    let acc: u32 = 0
+    for k in 0..4 {
+        let hv = hex_value(d[c.at + k])
+        if hv > 15 {
+            fail SchemaError { reason: .BadEscape }
+        }
+        acc = acc * 16 + hv.to_u32()
+    }
+    c.at += 4
+    acc
+}
+
+/// Parse one JSON string literal (escapes decoded, control characters rejected).
+priv fn parse_string(mut c: Cursor, d: [u8], mut out: std.bytes.Bytes) fails { SchemaError } {
+    if c.peek(d) != '"' {
+        fail SchemaError { reason: .BadString }
+    }
+    c.advance()
+    while true {
+        if c.at_end(d) {
+            fail SchemaError { reason: .UnterminatedString }
+        }
+        let b = d[c.at]
+        c.advance()
+        if b == '"' {
+            break
+        }
+        if b < 32 {
+            fail SchemaError { reason: .BadEscape }
+        }
+        if b != '\\' {
+            out.push_byte(b)
+            continue
+        }
+        if c.at_end(d) {
+            fail SchemaError { reason: .UnterminatedString }
+        }
+        let esc = d[c.at]
+        c.advance()
+        if esc == '"' {
+            out.push_byte('"')
+        } else if esc == '\\' {
+            out.push_byte('\\')
+        } else if esc == '/' {
+            out.push_byte('/')
+        } else if esc == 'b' {
+            out.push_byte(8)
+        } else if esc == 'f' {
+            out.push_byte(12)
+        } else if esc == 'n' {
+            out.push_byte(10)
+        } else if esc == 'r' {
+            out.push_byte(13)
+        } else if esc == 't' {
+            out.push_byte(9)
+        } else if esc == 'u' {
+            read_unicode_escape(mut c, d, mut out)?
+        } else {
+            fail SchemaError { reason: .BadEscape }
+        }
+    }
+}
+
+/// Convert a parsed byte string into an owned `str`, mapping bad UTF-8 to the schema error.
+priv fn owned_text(b: std.bytes.Bytes) -> str fails { SchemaError } {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => fail SchemaError { reason: .BadString },
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// D1 — lexical fixed point, exact i64 minor units, never through a binary float
+// ---------------------------------------------------------------------------------------
+
+const MAX_WHOLE: u64 = 92233720368547758
+const I64_MAX_U: u64 = 9223372036854775807
+const I64_MIN_ABS_U: u64 = 9223372036854775808
+
+/// Parse `^-?[0-9]+(\.[0-9]{1,2})?$` from raw bytes into i64 minor units (x100).
+pub fn parse_amount(raw: [u8]) -> i64 fails { SchemaError } {
+    if raw.len() == 0 {
+        fail SchemaError { reason: .BadAmount }
+    }
+    let i: u64 = 0
+    let negative = false
+    if raw[0] == '-' {
+        negative = true
+        i = 1
+    }
+    if i >= raw.len() {
+        fail SchemaError { reason: .BadAmount }
+    }
+    let whole: u64 = 0
+    let digits: u64 = 0
+    while i < raw.len() && raw[i] >= '0' && raw[i] <= '9' {
+        if whole > MAX_WHOLE {
+            fail SchemaError { reason: .BadAmount }
+        }
+        whole = whole * 10 + (raw[i] - '0').to_u64()
+        digits += 1
+        i += 1
+    }
+    if digits == 0 {
+        fail SchemaError { reason: .BadAmount }
+    }
+    let frac: u64 = 0
+    let frac_digits: u64 = 0
+    if i < raw.len() {
+        if raw[i] != '.' {
+            fail SchemaError { reason: .BadAmount }
+        }
+        i += 1
+        while i < raw.len() && raw[i] >= '0' && raw[i] <= '9' {
+            if frac_digits >= 2 {
+                fail SchemaError { reason: .BadAmount }
+            }
+            frac = frac * 10 + (raw[i] - '0').to_u64()
+            frac_digits += 1
+            i += 1
+        }
+        if frac_digits == 0 {
+            fail SchemaError { reason: .BadAmount }
+        }
+        if frac_digits == 1 {
+            frac = frac * 10
+        }
+    }
+    if i != raw.len() {
+        fail SchemaError { reason: .BadAmount }
+    }
+    if whole > MAX_WHOLE {
+        fail SchemaError { reason: .BadAmount }
+    }
+    let minor: u64 = whole * 100 + frac
+    if negative {
+        if minor > I64_MIN_ABS_U {
+            fail SchemaError { reason: .BadAmount }
+        }
+        if minor == I64_MIN_ABS_U {
+            std.i64.MIN
+        } else {
+            -(minor.to_i64())
+        }
+    } else {
+        if minor > I64_MAX_U {
+            fail SchemaError { reason: .BadAmount }
+        }
+        minor.to_i64()
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// D2 — strict 4-key record: id, category, amount, ok; nothing else, each exactly once
+// ---------------------------------------------------------------------------------------
+
+const KEY_ID: u8 = 1
+const KEY_CATEGORY: u8 = 2
+const KEY_AMOUNT: u8 = 4
+const KEY_OK: u8 = 8
+const ALL_KEYS: u8 = 15
+
+priv fn key_bit(keys: Keys, name: str) -> u8 {
+    if name == keys.id {
+        KEY_ID
+    } else if name == keys.category {
+        KEY_CATEGORY
+    } else if name == keys.amount {
+        KEY_AMOUNT
+    } else if name == keys.ok {
+        KEY_OK
+    } else {
+        0
+    }
+}
+
+/// Parse exactly one NDJSON line with the v2 canonical key names (tests + fuzz entry point).
+priv fn parse(d: [u8]) -> Record fails { SchemaError } {
+    parse_with(d, Keys.default())?
+}
+
+test "mapped key names parse and validate" {
+    let keys = Keys { id: "uid", category: "kind", amount: "cents", ok: "flag" }
+    assert Keys.is_valid(keys)
+    let d = std.bytes.of_str("{\"uid\":\"a\",\"kind\":\"b\",\"cents\":1.05,\"flag\":true}")
+    let rec = parse_with(d, keys)?
+    assert rec.id == "a"
+    assert rec.category == "b"
+    assert rec.amount_minor == 105
+    assert rec.ok
+    assert !Keys.is_valid(Keys { id: "a", category: "a", amount: "c", ok: "d" })
+    assert !Keys.is_valid(Keys { id: "", category: "b", amount: "c", ok: "d" })
+    assert Keys.is_valid(Keys.default())
+}
+
+/// Parse exactly one NDJSON line (LF and one trailing CR already stripped) into a `Record`,
+/// matching the four mapped key names (`--key-id`/`--key-category`/`--key-amount`/`--key-ok`).
+pub fn parse_with(d: [u8], keys: Keys) -> Record fails { SchemaError } {
+    let c = Cursor.new()
+    c.skip_ws(d)
+    if c.peek(d) != '{' {
+        fail SchemaError { reason: .NotAnObject }
+    }
+    c.advance()
+    c.skip_ws(d)
+    if c.peek(d) == '}' {
+        fail SchemaError { reason: .EmptyObject }
+    }
+    let id: str = ""
+    let category: str = ""
+    let amount_minor: i64 = 0
+    let ok: bool = false
+    let seen: u8 = 0
+    while true {
+        c.skip_ws(d)
+        let key_bytes = std.bytes.Bytes.with_capacity(16)
+        parse_string(mut c, d, mut key_bytes)?
+        let key = owned_text(key_bytes)?
+        let bit = key_bit(keys, key)
+        if bit == 0 {
+            fail SchemaError { reason: .UnknownKey }
+        }
+        if (seen & bit) != 0 {
+            fail SchemaError { reason: .DuplicateKey }
+        }
+        c.skip_ws(d)
+        if c.peek(d) != ':' {
+            fail SchemaError { reason: .BadSeparator }
+        }
+        c.advance()
+        c.skip_ws(d)
+        if bit == KEY_OK {
+            if c.peek(d) == 't' {
+                consume_word(mut c, d, "true")?
+                ok = true
+            } else if c.peek(d) == 'f' {
+                consume_word(mut c, d, "false")?
+                ok = false
+            } else {
+                fail SchemaError { reason: .BadBool }
+            }
+        } else if bit == KEY_AMOUNT {
+            let start = c.at
+            while !c.at_end(d) {
+                let b = c.peek(d)
+                if b == ' ' || b == '\t' || b == ',' || b == '}' {
+                    break
+                }
+                c.advance()
+            }
+            if c.at == start {
+                fail SchemaError { reason: .BadAmount }
+            }
+            amount_minor = parse_amount(d[start..c.at])?
+        } else {
+            let text_bytes = std.bytes.Bytes.with_capacity(16)
+            parse_string(mut c, d, mut text_bytes)?
+            let text = owned_text(text_bytes)?
+            if text.len() == 0 {
+                fail SchemaError { reason: .EmptyString }
+            }
+            if bit == KEY_ID {
+                id = text
+            } else {
+                category = text
+            }
+        }
+        seen = seen | bit
+        c.skip_ws(d)
+        let ch = c.peek(d)
+        if ch == ',' {
+            c.advance()
+            continue
+        }
+        if ch == '}' {
+            c.advance()
+            break
+        }
+        fail SchemaError { reason: .BadSeparator }
+    }
+    c.skip_ws(d)
+    if !c.at_end(d) {
+        fail SchemaError { reason: .TrailingData }
+    }
+    if seen != ALL_KEYS {
+        fail SchemaError { reason: .MissingField }
+    }
+    Record { id: id, category: category, amount_minor: amount_minor, ok: ok }
+}
+
+priv fn consume_word(mut c: Cursor, d: [u8], word: str) fails { SchemaError } {
+    if c.at + word.len() > d.len() {
+        fail SchemaError { reason: .BadBool }
+    }
+    for k in 0..word.len() {
+        if d[c.at + k] != word.byte(k) {
+            fail SchemaError { reason: .BadBool }
+        }
+    }
+    c.at += word.len()
+}
+
+// ---------------------------------------------------------------------------------------
+// canonical JSON string output (§5): escapes match Python's json.dumps(ensure_ascii=False)
+// ---------------------------------------------------------------------------------------
+
+const HEX_DIGITS: str = "0123456789abcdef"
+
+pub fn encode_str(s: str, mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == 8 {
+            out.push_str("\\b")
+        } else if b == 12 {
+            out.push_str("\\f")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b < 32 {
+            out.push_str("\\u00")
+            out.push_byte(HEX_DIGITS.byte((b >> 4).to_u64()))
+            out.push_byte(HEX_DIGITS.byte((b & 15).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+// ---------------------------------------------------------------------------------------
+// inline unit tests (pure: no provide, no effects)
+// ---------------------------------------------------------------------------------------
+
+// `try f()` (no catch) yields Result<T, E>, so a test can inspect the error value.
+priv fn parse_reason(text: str) -> Option<Reason> {
+    match try parse(std.bytes.of_str(text)) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.reason_of()),
+    }
+}
+
+priv fn amount_of(text: str) -> Option<i64> {
+    match try parse_amount(std.bytes.of_str(text)) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn amount_reason(text: str) -> Option<Reason> {
+    match try parse_amount(std.bytes.of_str(text)) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.reason_of()),
+    }
+}
+
+test "parses a minimal record into exact minor units" {
+    let d = std.bytes.of_str("{\"id\":\"r1\",\"category\":\"ops\",\"amount\":0.10,\"ok\":true}")
+    let r = parse(d)?
+    assert r.id == "r1"
+    assert r.category == "ops"
+    assert r.amount_minor == 10
+    assert r.ok
+}
+
+test "parses key order freely and keeps negative minor units exact" {
+    let d = std.bytes.of_str("{\"ok\":false,\"amount\":-3.05,\"category\":\"dev\",\"id\":\"r9\"}")
+    let r = parse(d)?
+    assert r.amount_minor == -305
+    assert !r.ok
+    assert r.id == "r9"
+}
+
+test "rejects unknown and duplicate keys" {
+    let unknown = parse_reason("{\"id\":\"r1\",\"category\":\"ops\",\"amount\":0.10,\"ok\":true,\"x\":1}")
+    assert unknown == .Some(Reason.UnknownKey)
+    let dup = parse_reason("{\"id\":\"a\",\"id\":\"b\",\"category\":\"b\",\"amount\":1,\"ok\":true}")
+    assert dup == .Some(Reason.DuplicateKey)
+}
+
+test "rejects a missing key" {
+    let missing = parse_reason("{\"id\":\"r1\",\"category\":\"ops\",\"amount\":0.10}")
+    assert missing == .Some(Reason.MissingField)
+}
+
+test "rejects an exponent amount and three decimals" {
+    assert amount_reason("1e2") == .Some(Reason.BadAmount)
+    assert amount_reason("0.100") == .Some(Reason.BadAmount)
+}
+
+test "accepts one and two decimals, integers, leading zeros and negative zero" {
+    assert amount_of("0.1") == .Some(10)
+    assert amount_of("12") == .Some(1200)
+    assert amount_of("-0.10") == .Some(-10)
+    assert amount_of("007.5") == .Some(750)
+    assert amount_of("0") == .Some(0)
+    assert amount_of("-0") == .Some(0)
+    assert amount_of("92233720368547758.07") == .Some(std.i64.MAX)
+}
+
+test "rejects malformed amount shapes" {
+    assert amount_reason("") == .Some(Reason.BadAmount)
+    assert amount_reason("-") == .Some(Reason.BadAmount)
+    assert amount_reason(".5") == .Some(Reason.BadAmount)
+    assert amount_reason("1.") == .Some(Reason.BadAmount)
+    assert amount_reason("+1") == .Some(Reason.BadAmount)
+    assert amount_reason("1E-2") == .Some(Reason.BadAmount)
+    assert amount_reason("1 ") == .Some(Reason.BadAmount)
+    assert amount_reason("92233720368547759") == .Some(Reason.BadAmount)
+}
+
+test "decodes and re-encodes string escapes canonically" {
+    let d = std.bytes.of_str("{\"id\":\"esc\\\"q\",\"category\":\"a\\\\b\",\"amount\":1,\"ok\":true}")
+    let r = parse(d)?
+    assert r.id == "esc\"q"
+    assert r.category == "a\\b"
+    let out = std.bytes.Bytes.with_capacity(64)
+    encode_str(r.id, mut out)
+    assert out.to_str()? == "\"esc\\\"q\""
+}
+
+test "rejects a lone surrogate and joins a surrogate pair" {
+    let lone = parse_reason("{\"id\":\"\\ud800\",\"category\":\"ops\",\"amount\":1,\"ok\":true}")
+    assert lone == .Some(Reason.BadEscape)
+    let pair = std.bytes.of_str("{\"id\":\"\\ud83d\\ude80\",\"category\":\"ops\",\"amount\":1,\"ok\":true}")
+    let r = parse(pair)?
+    assert r.id == "\u{1F680}"
+}
+
+test "rejects blank lines, arrays, trailing data and empty strings" {
+    assert parse_reason("") == .Some(Reason.NotAnObject)
+    assert parse_reason("[]") == .Some(Reason.NotAnObject)
+    assert parse_reason("{}") == .Some(Reason.EmptyObject)
+    assert parse_reason("{\"id\":\"a\",\"category\":\"b\",\"amount\":1,\"ok\":true}x") == .Some(Reason.TrailingData)
+    assert parse_reason("{\"id\":\"\",\"category\":\"b\",\"amount\":1,\"ok\":true}") == .Some(Reason.EmptyString)
+    assert parse_reason("{\"id\":\"a\",\"category\":\"b\",\"amount\":1,\"ok\":1}") == .Some(Reason.BadBool)
+}
+
+// ---------------------------------------------------------------------------------------
+// fuzz / property targets (`blood test --fuzz`): VM tape-driven, pure, allocation-light.
+// ---------------------------------------------------------------------------------------
+
+/// Any byte string, well formed or not, must yield Ok or Err — never a trap — and a parsed
+/// record must survive a canonical re-encode + re-parse with identical fields (exact minor units).
+/// A rejection is a valid total outcome, so it counts as a pass.
+priv fn schema_round_trips(raw: Vec<u8>) -> bool fails { SchemaError } {
+    match try parse(raw) {
+        .Ok(rec) => {
+            let out = std.bytes.Bytes.with_capacity(128)
+            out.push_str("{\"id\":")
+            encode_str(rec.id, mut out)
+            out.push_str(",\"category\":")
+            encode_str(rec.category, mut out)
+            out.push_str(",\"amount\":")
+            out.push_i64(rec.amount_minor)
+            out.push_str(",\"ok\":")
+            out.push_str(if rec.ok { "true" } else { "false" })
+            out.push_str("}")
+            let again = parse(out.view_of())?
+            again.amount_minor == rec.amount_minor && again.id == rec.id &&
+                again.category == rec.category && again.ok == rec.ok
+        },
+        .Err(_) => true,
+    }
+}
+
+test "fuzz schema parse is total and round-trips" (seed: u64, mut t: std.Tape) {
+    let len = t.pick(64)
+    assert schema_round_trips(t.bytes(len))?
+}
+
+/// Canonical string re-encoding must be idempotent: encoding a value twice in a row yields the
+/// same bytes, and the result round-trips back to the same text.
+test "fuzz canonical string encoding is idempotent" (seed: u64, mut t: std.Tape) {
+    let text = t.utf8(24)
+    let first = std.bytes.Bytes.with_capacity(96)
+    encode_str(text, mut first)
+    let rendered = first.to_str()?
+    let second = std.bytes.Bytes.with_capacity(96)
+    encode_str(rendered, mut second)
+    let round_trip = parse_quoted(second.view_of())?
+    assert round_trip == rendered
+}
+
+/// `parse_quoted` reads back a single canonical JSON string literal produced by `encode_str`.
+priv fn parse_quoted(d: [u8]) -> str fails { SchemaError } {
+    let c = Cursor.new()
+    let out = std.bytes.Bytes.with_capacity(32)
+    parse_string(mut c, d, mut out)?
+    if !c.at_end(d) {
+        fail SchemaError { reason: .TrailingData }
+    }
+    owned_text(out)?
+}
+
+/// The lexical fixed-point parser must map every `whole.frac` text to exactly `whole*100+frac`
+/// minor units, and must reject the equivalent exponent / three-decimal spellings.
+test "fuzz lexical amounts are exact integer minor units" (seed: u64, mut t: std.Tape) {
+    let whole = t.pick(1000000)
+    let frac = t.pick(100)
+    let negative = t.bool()
+    let text = ""
+    if negative {
+        text.push("-")
+    }
+    text.push_u64(whole)
+    text.push(".")
+    if frac < 10 {
+        text.push("0")
+    }
+    text.push_u64(frac)
+    let minor = parse_amount(text)?
+    let expected = (whole * 100 + frac).to_i64()
+    if negative {
+        assert minor == -expected
+    } else {
+        assert minor == expected
+    }
+    let exponent = "${text}e1"
+    assert amount_reason(exponent) == .Some(Reason.BadAmount)
+    let extra = "${text}0"
+    assert amount_reason(extra) == .Some(Reason.BadAmount)
+}

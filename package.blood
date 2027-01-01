@@ -1,0 +1,6 @@
+Package {
+    name: "bpipe"
+    version: "0.0.1"
+    entry: "bpipe.main"
+    ffi: Ffi {}
+}

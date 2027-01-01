@@ -1,0 +1,291 @@
+name: release
+
+# bpipe release pipeline (v0.0.1 overlay).
+# Zero unverified releases: the sealed oracle check, blood check/lint/test,
+# the full verify.sh Gates 1-5, tests/smoke_v3.sh and the strict < 5.0 MiB
+# RSS smoke must all pass on the exact tagged commit before anything is
+# packaged or published. The packaged binary is then re-probed from the
+# extracted tarball before softprops/action-gh-release runs.
+#
+# Trigger with:  git push origin v0.0.1
+#       or:      gh workflow run release.yml -f tag=v0.0.1
+# Manual dispatch requires the tag to already exist: checkout fails fast
+# otherwise, so a release can never be published from an untagged commit
+# by accident.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to publish, e.g. v0.0.1"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# Never cancel a publish half-way: a cancelled release job can leave a
+# release object without all of its assets.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  LC_ALL: C
+
+jobs:
+  release:
+    name: verify-then-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout (tagged commit)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # Push events check out the pushed tag; manual dispatch checks out
+          # the requested existing tag (empty input falls back to github.ref).
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Resolve and validate release tag
+        id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="$REF_NAME"
+          fi
+          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$'; then
+            echo "::error::tag '$tag' is not a version tag like v0.0.1"
+            exit 1
+          fi
+          version=${tag#v}
+          prerelease=false
+          if printf '%s' "$tag" | grep -q '-'; then
+            prerelease=true
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "is-prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "release tag=$tag version=$version prerelease=$prerelease"
+          if git rev-parse --verify "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "tag ref present locally: $tag"
+          else
+            echo "tag ref not materialised locally; verifying $tag resolves to the checked-out HEAD"
+            if [ "$(git rev-parse "$tag^{commit}")" != "$(git rev-parse HEAD)" ]; then
+              echo "::error::checked-out HEAD does not match tag $tag"
+              exit 1
+            fi
+          fi
+          echo "checked out: $(git rev-parse HEAD)"
+
+      - name: Locate bpipe project root
+        id: project
+        uses: ./.github/actions/locate-project
+
+      - name: Install pinned Blood toolchain (0.0.28) + Clang 16+
+        uses: ./.github/actions/setup-blood
+        with:
+          version: "0.0.28"
+          archive-sha256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+
+      - name: Probe Blood CLI surface (help text only)
+        id: probe
+        run: bash .github/scripts/probe-blood-flags.sh
+
+      - name: Gate 1 - sealed v2 oracle integrity
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs['project-dir'] }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          sha256sum -c .oracle.sha256
+
+      - name: Allow unprivileged user namespaces (best effort, reported)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo sysctl -w kernel.unprivileged_userns_clone=1
+
+      - name: blood check and lint
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs['project-dir'] }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          blood check
+          blood lint
+
+      # Same probed-flag rule as ci.yml: --release is added only when
+      # `blood test --help` documents it in 0.0.28; the in-repo proven
+      # --guard=underflow form is the fallback and is logged as such.
+      - name: blood test (release + guard when probed)
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs['project-dir'] }}
+          HAS_RELEASE: ${{ steps.probe.outputs.has_release }}
+          HAS_GUARD: ${{ steps.probe.outputs.has_guard }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          args=(blood test)
+          if [ "$HAS_RELEASE" = "true" ]; then
+            args+=(--release)
+          else
+            echo "NOTE: 'blood test --help' does not document --release in 0.0.28; running the in-repo proven 'blood test --guard=underflow' form"
+          fi
+          if [ "$HAS_GUARD" = "true" ]; then
+            args+=(--guard=underflow)
+          else
+            echo "WARNING: 'blood test --help' does not document --guard; running blood test without it"
+          fi
+          printf 'running:'
+          printf ' %s' "${args[@]}"
+          printf '\n'
+          "${args[@]}"
+
+      - name: Build optimised binary (--opt=3)
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs['project-dir'] }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          blood build --opt=3 -o bin/bpipe
+          ls -l bin/bpipe
+
+      - name: Gates 1-5 - bash verify.sh (zero unverified releases)
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs['project-dir'] }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          bash verify.sh 2>&1 | tee "$GITHUB_WORKSPACE/verification.log"
+          grep -E '^GATE5 avg_sec=' "$GITHUB_WORKSPACE/verification.log"
+
+      - name: v3 feature smoke - bash tests/smoke_v3.sh
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs['project-dir'] }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          bash tests/smoke_v3.sh 2>&1 | tee "$GITHUB_WORKSPACE/smoke_v3.log"
+
+      - name: Strict RSS (< 5.0 MiB) + determinism smoke
+        env:
+          BPIPE_BIN: ${{ github.workspace }}/${{ steps.project.outputs['project-dir'] }}/bin/bpipe
+          ROWS: "200000"
+          RSS_BUDGET_KIB: "5120"
+        run: |
+          set -euo pipefail
+          bash "$GITHUB_WORKSPACE/.github/scripts/perf_smoke.sh" 2>&1 | tee "$GITHUB_WORKSPACE/perf-smoke.log"
+
+      - name: Package release assets (stripped binary + tarball + checksums)
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs['project-dir'] }}
+        run: |
+          set -euo pipefail
+          stage=$(mktemp -d)
+          cp "$PROJECT_DIR/bin/bpipe" "$stage/bpipe"
+          cp "$PROJECT_DIR/README.md" "$PROJECT_DIR/SYSTEM_DESIGN.md" "$PROJECT_DIR/LICENSE" "$stage/"
+          cp "$GITHUB_WORKSPACE/verification.log" "$stage/"
+          tar -C "$stage" -czf "$GITHUB_WORKSPACE/bpipe-linux-x86_64.tar.gz" .
+          rm -rf "$stage"
+
+          cp "$PROJECT_DIR/bin/bpipe" "$GITHUB_WORKSPACE/bpipe-linux-x86_64"
+          strip "$GITHUB_WORKSPACE/bpipe-linux-x86_64"
+          chmod +x "$GITHUB_WORKSPACE/bpipe-linux-x86_64"
+
+          cd "$GITHUB_WORKSPACE"
+          sha256sum bpipe-linux-x86_64.tar.gz bpipe-linux-x86_64 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -l bpipe-linux-x86_64.tar.gz bpipe-linux-x86_64 SHA256SUMS.txt
+          file bpipe-linux-x86_64
+
+      - name: Re-probe the packaged binaries (never ship what you did not run)
+        env:
+          RELEASE_CHECK: ${{ runner.temp }}/release-check
+        run: |
+          set -euo pipefail
+          mkdir -p "$RELEASE_CHECK"
+          tar -xzf bpipe-linux-x86_64.tar.gz -C "$RELEASE_CHECK"
+          sample=$(mktemp)
+          cat >"$sample" <<'EOF'
+          {"id":"r1","category":"ops","amount":0.10,"ok":true}
+          {"id":"r2","category":"dev","amount":-3.05,"ok":false}
+          EOF
+          want='{"rows":2,"sum_minor":-295,"ok_count":1,"bad_count":1}'
+          got_tarball=$("$RELEASE_CHECK/bpipe" --mode summary --input "$sample")
+          got_bare=$(./bpipe-linux-x86_64 --mode summary --input "$sample")
+          echo "tarball: $got_tarball"
+          echo "bare:    $got_bare"
+          if [ "$got_tarball" != "$want" ]; then
+            echo "::error::packaged tarball binary output mismatch"
+            exit 1
+          fi
+          if [ "$got_bare" != "$want" ]; then
+            echo "::error::stripped bare binary output mismatch"
+            exit 1
+          fi
+          echo "packaged binaries verified"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: bpipe ${{ steps.tag.outputs.tag }}
+          draft: false
+          prerelease: ${{ steps.tag.outputs['is-prerelease'] }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            bpipe-linux-x86_64.tar.gz
+            bpipe-linux-x86_64
+            SHA256SUMS.txt
+            verification.log
+          body: |
+            bpipe ${{ steps.tag.outputs.tag }} — verified release.
+
+            Every asset below was produced only after all gates passed on this exact commit:
+            sealed-oracle integrity (`sha256sum -c .oracle.sha256`), `blood check` / `blood lint` /
+            `blood test`, `bash verify.sh` (Gates 1-5: oracle integrity, static/effect purity,
+            91-case cross-language parity, self-idempotency, memory/latency budget),
+            `bash tests/smoke_v3.sh`, and the strict < 5.0 MiB peak-RSS smoke on both input lanes.
+            The packaged binaries were re-run after packaging before publication.
+
+            Assets:
+            - `bpipe-linux-x86_64.tar.gz` — release binary (`bpipe`) plus README.md, SYSTEM_DESIGN.md, LICENSE and verification.log
+            - `bpipe-linux-x86_64` — the same binary, stripped, as a bare executable
+            - `SHA256SUMS.txt` — SHA-256 of both binary assets above
+            - `verification.log` — Gate 1-5 output for this exact commit
+
+            Verify before running:
+
+            ```
+            sha256sum -c SHA256SUMS.txt
+            tar -xzf bpipe-linux-x86_64.tar.gz
+            ./bpipe --mode summary < rows.ndjson
+            ```
+
+      - name: Upload release evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bpipe-release-${{ steps.tag.outputs.tag }}
+          path: |
+            verification.log
+            smoke_v3.log
+            perf-smoke.log
+            SHA256SUMS.txt
+          if-no-files-found: warn
+          retention-days: 90

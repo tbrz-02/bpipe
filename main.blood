@@ -1,0 +1,657 @@
+namespace bpipe
+
+// bpipe 0.0.1 — thin effect shell (SYSTEM_DESIGN.md §2, D3, D5, D6, D7).
+// Effects: Stdio + Fs (only when --input is given) + Env (argv) + Process (SIGPIPE guard)
+//          + os.Libc (the POSIX read(2) binding behind the unified 64 KiB chunk reader).
+// Both input lanes stream through one engine: nothing is ever slurped whole.
+// No TLS, no crypto, no network, no clock. All decisions live in the two pure modules.
+
+const EXIT_OK: u8 = 0
+const KEEP: u8 = 0
+const STOP_PIPE: u8 = 1
+const EXIT_USAGE: u8 = 2
+const EXIT_IO: u8 = 3
+const EXIT_JSON: u8 = 4
+const EXIT_LIMIT: u8 = 5
+
+/// D3: a single line may never exceed 1 MiB; the reader aborts at byte 1,048,577.
+const LINE_CAP: u64 = 1048576
+/// D3: bounded fixed chunk size for both lanes (fd 0 and `--input <path>`).
+const CHUNK: u64 = 65536
+/// fd 0, wrapped as a borrowed handle for the shared chunk engine (never closed).
+const STDIN_FD: i32 = 0
+
+@derive(Copy, Eq, Show)
+enum Mode {
+    Summary,
+    Filter,
+    Rollup,
+}
+
+/// quarantine (B): what happens to a row that fails with exit 4.
+@derive(Copy, Eq, Show)
+enum OnError {
+    Fail,
+    Quarantine,
+}
+
+/// A bad command line (§4) - the failure type of `parse_cli`.
+struct Usage {
+    detail: str,
+}
+
+struct Config {
+    mode: Mode,
+    filter: bpipe.core.Filter,
+    input: str,
+    from_stdin: bool,
+    /// key mapping (A): the four input key names (`--key-*`).
+    keys: bpipe.schema.Keys,
+    /// quarantine (B): `--on-error fail|quarantine`.
+    on_error: OnError,
+    dead_letter: str,
+    /// rollup (C): `--group-by category|ok` for `--mode rollup`.
+    group_by: bpipe.core.GroupBy,
+}
+
+struct State {
+    summary: bpipe.core.Summary,
+    rollup: bpipe.core.Rollup,
+}
+
+/// Report one error record on stderr and return the documented exit code (§5/§6).
+priv fn report(exit_code: u8, code: str, detail: str) -> u8 needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(96)
+    bpipe.core.encode_error(code, detail, mut buf)
+    std.sys.Stdio.eprintln(buf.into_str_lossy())
+    exit_code
+}
+
+/// Write one canonical filter row; distinguishes EPIPE (clean stop) from a real IO failure.
+priv fn write_row(r: bpipe.schema.Record) -> u8 needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(128)
+    bpipe.core.encode_row(r, mut buf)
+    match try std.sys.Stdio.write_out_or_broken_pipe(buf.view_of()) {
+        .Ok(true) => KEEP,
+        .Ok(false) => STOP_PIPE,
+        .Err(_) => EXIT_IO,
+    }
+}
+
+priv fn write_summary(s: bpipe.core.Summary, quarantining: bool) -> u8 needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(96)
+    if quarantining {
+        bpipe.core.encode_summary_quarantine(s, mut buf)
+    } else {
+        bpipe.core.encode_summary(s, mut buf)
+    }
+    match try std.sys.Stdio.write_out_or_broken_pipe(buf.view_of()) {
+        .Ok(_) => EXIT_OK,
+        .Err(_) => EXIT_IO,
+    }
+}
+
+priv fn has_only_utf8(d: [u8]) -> bool {
+    match try std.bytes.validate_utf8(d) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// D6: strip exactly one trailing CR so CRLF behaves like LF.
+priv fn line_end(d: [u8]) -> u64 {
+    if d.len() > 0 && d[d.len() - 1] == '\r' {
+        d.len() - 1
+    } else {
+        d.len()
+    }
+}
+
+/// rollup (C): stream every group as one compact NDJSON line, ascending key order.
+priv fn write_rollup(roll: bpipe.core.Rollup) -> u8 needs { std.sys.Stdio } {
+    if bpipe.core.Rollup.len(roll) == 0 {
+        return EXIT_OK
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    bpipe.core.encode_rollup(roll, mut buf)
+    match try std.sys.Stdio.write_out_or_broken_pipe(buf.view_of()) {
+        .Ok(_) => EXIT_OK,
+        .Err(_) => EXIT_IO,
+    }
+}
+
+/// quarantine (B): append one compact dead-letter record and keep going. A failed write is fatal
+/// IO_ERROR (exit 3): the quarantine file is the audit trail, so it must never silently drop.
+priv fn write_dead_letter(
+    mut dlbuf: std.bytes.Bytes,
+    dl: std.os.Fd,
+    label: str,
+    lineno: u64,
+    code: str,
+    detail: str,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.os.Libc } {
+    dlbuf.clear()
+    dlbuf.push_str("{\"line\":")
+    dlbuf.push_u64(lineno)
+    dlbuf.push_str(",\"error\":")
+    bpipe.schema.encode_str(code, mut dlbuf)
+    dlbuf.push_str(",\"detail\":")
+    bpipe.schema.encode_str(detail, mut dlbuf)
+    dlbuf.push_str("}\n")
+    match try std.sys.Fs.write_all(dl, dlbuf.view_of()) {
+        .Ok(_) => KEEP,
+        .Err(_) => report(EXIT_IO, "IO_ERROR", "cannot write $label"),
+    }
+}
+
+/// Handle one line: validate UTF-8, parse the strict schema, then filter, accumulate or roll up.
+/// Returns 0 to keep reading, or the exit code to stop with (error already reported).
+priv fn handle_line(
+    raw: [u8],
+    cfg: Config,
+    mut st: State,
+    dl: std.os.Fd,
+    dl_on: bool,
+    mut dlbuf: std.bytes.Bytes,
+    lineno: u64,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.os.Libc } {
+    if raw.len() > LINE_CAP {
+        return report(EXIT_LIMIT, "LINE_TOO_LONG", "line ${lineno} exceeded 1048576 bytes")
+    }
+    let line = raw[0..line_end(raw)]
+    if !has_only_utf8(line) {
+        let detail = "line ${lineno}: invalid utf-8 byte sequence"
+        if dl_on {
+            let w = write_dead_letter(mut dlbuf, dl, cfg.dead_letter, lineno, "INVALID_UTF8", detail)
+            if w != KEEP {
+                return w
+            }
+            st.summary = bpipe.core.note_quarantine(st.summary)
+            return KEEP
+        }
+        return report(EXIT_JSON, "INVALID_UTF8", detail)
+    }
+    let rec = match try bpipe.schema.parse_with(line, cfg.keys) {
+        .Ok(r) => r,
+        .Err(e) => {
+            let why = e.reason_of().text()
+            let detail = "line ${lineno}: $why"
+            if dl_on {
+                let w = write_dead_letter(mut dlbuf, dl, cfg.dead_letter, lineno, "MALFORMED_JSON", detail)
+                if w != KEEP {
+                    return w
+                }
+                st.summary = bpipe.core.note_quarantine(st.summary)
+                return KEEP
+            }
+            return report(EXIT_JSON, "MALFORMED_JSON", detail)
+        },
+    }
+    if cfg.mode == Mode.Summary {
+        match try bpipe.core.account(st.summary, rec) {
+            .Ok(next) => {
+                st.summary = next
+                EXIT_OK
+            },
+            .Err(_) => report(EXIT_LIMIT, "INTEGER_OVERFLOW", "line ${lineno}: sum_minor overflow"),
+        }
+    } else if cfg.mode == Mode.Rollup {
+        match try bpipe.core.rollup_add(mut st.rollup, rec, cfg.group_by) {
+            .Ok(_) => EXIT_OK,
+            .Err(e) => match e.fault_of() {
+                bpipe.core.RollupFault.CardinalityOverflow => report(
+                    EXIT_LIMIT,
+                    "CARDINALITY_OVERFLOW",
+                    "line ${lineno}: exceeded 65536 unique groups",
+                ),
+                bpipe.core.RollupFault.IntegerOverflow => report(
+                    EXIT_LIMIT,
+                    "INTEGER_OVERFLOW",
+                    "line ${lineno}: sum_minor overflow",
+                ),
+            },
+        }
+    } else if bpipe.core.matches(rec, cfg.filter) {
+        write_row(rec)
+    } else {
+        KEEP
+    }
+}
+
+/// D3/D5: which lane the unified 64 KiB chunk reader is driving. Both lanes run the exact
+/// same loop, so limits, line splitting and exit codes cannot drift apart.
+@derive(Copy)
+enum Source {
+    Stdin,
+    File,
+}
+
+/// D3/D5: the one chunked read step. `Stdio.read_in` fills the buffer from fd 0; the file lane
+/// uses the stdlib chunked reader `Bytes.read_from_fd` (POSIX read(2) binding) on the open fd.
+/// Returns the byte count of this chunk (`0` = EOF), or `.None` on a read error.
+priv fn read_chunk(mut inbuf: std.bytes.Bytes, src: Source, fd: std.os.Fd) -> Option<u64>
+    needs { std.sys.Stdio, std.os.Libc } {
+    match src {
+        Source.Stdin => match try std.sys.Stdio.read_in(mut inbuf) {
+            .Ok(n) => .Some(n),
+            .Err(_) => .None,
+        },
+        Source.File => match try std.bytes.Bytes.read_from_fd(mut inbuf, fd, CHUNK) {
+            .Ok(n) => .Some(n),
+            .Err(_) => .None,
+        },
+    }
+}
+
+/// D3/D5: the single bounded streaming engine. `fd 0` and `--input <path>` both arrive here, so
+/// a 64 KiB chunk boundary, a 1 MiB line, CRLF, a missing trailing newline and every exit code
+/// behave identically on both lanes. `label` is only used for the IO_ERROR detail text.
+priv fn stream_lines(
+    cfg: Config,
+    mut st: State,
+    src: Source,
+    fd: std.os.Fd,
+    label: str,
+    dl: std.os.Fd,
+    dl_on: bool,
+    mut dlbuf: std.bytes.Bytes,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.os.Libc } {
+    let inbuf = std.bytes.Bytes.with_capacity(CHUNK)
+    let total: u64 = 0
+    let lineno: u64 = 0
+    while true {
+        let n = match read_chunk(mut inbuf, src, fd) {
+            .Some(k) => k,
+            .None => return report(EXIT_IO, "IO_ERROR", "cannot read $label"),
+        }
+        total += n
+        let at: u64 = 0
+        while true {
+            let nl = std.bytes.find_byte(inbuf.view_of(), at, inbuf.len(), '\n')
+            if nl >= inbuf.len() {
+                break
+            }
+            let raw = inbuf.view_range(at, nl)
+            lineno += 1
+            let code = handle_line(raw, cfg, mut st, dl, dl_on, mut dlbuf, lineno)
+            if code == STOP_PIPE {
+                return EXIT_OK
+            }
+            if code != KEEP {
+                return code
+            }
+            at = nl + 1
+        }
+        inbuf.consume(at)
+        if inbuf.len() > LINE_CAP {
+            return report(EXIT_LIMIT, "LINE_TOO_LONG", "line ${lineno + 1} exceeded 1048576 bytes")
+        }
+        if n == 0 {
+            if inbuf.len() > 0 {
+                let tail = inbuf.view_range(0, inbuf.len())
+                lineno += 1
+                let code = handle_line(tail, cfg, mut st, dl, dl_on, mut dlbuf, lineno)
+                if code == STOP_PIPE {
+                    return EXIT_OK
+                }
+                if code != KEEP {
+                    return code
+                }
+                inbuf.clear()
+            }
+            break
+        }
+    }
+    if total == 0 {
+        return report(EXIT_IO, "EMPTY_INPUT", "0 bytes received")
+    }
+    if cfg.mode == Mode.Summary {
+        return write_summary(st.summary, dl_on)
+    }
+    if cfg.mode == Mode.Rollup {
+        return write_rollup(st.rollup)
+    }
+    EXIT_OK
+}
+
+/// The one lane runner. fd 0 is wrapped/unwrapped around the shared engine and never closed;
+/// the `--input` lane opens one streaming descriptor, drives the same engine, then closes it.
+/// `dl`/`dl_on` carry the optional dead-letter descriptor into the same per-line path.
+priv fn run_lane(
+    cfg: Config,
+    mut st: State,
+    dl: std.os.Fd,
+    dl_on: bool,
+    mut dlbuf: std.bytes.Bytes,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    if cfg.from_stdin {
+        let fd0 = std.os.from_raw(STDIN_FD)
+        let code = stream_lines(cfg, mut st, Source.Stdin, fd0, "<stdin>", dl, dl_on, mut dlbuf)
+        let _raw = std.os.into_raw(move fd0)
+        code
+    } else {
+        let fd = match try std.sys.Fs.open(cfg.input, std.sys.OpenHow.Read) {
+            .Ok(f) => f,
+            .Err(_) => return report(EXIT_IO, "IO_ERROR", "cannot read ${cfg.input}"),
+        }
+        let code = stream_lines(cfg, mut st, Source.File, fd, cfg.input, dl, dl_on, mut dlbuf)
+        std.sys.Fs.close_quiet(move fd)
+        code
+    }
+}
+
+/// §4: strict flag grammar (adds `--key-*`, `--on-error`, `--dead-letter`, `--group-by`).
+/// Unknown flag, duplicate flag, missing value, stray mode flag, missing filter flag, empty or
+/// duplicate mapped key names, and an operator/value mismatch all fail with exit 2.
+priv fn parse_cli(args: Vec<str>) -> Config fails { Usage } {
+    let mode_text = ""
+    let field_text = ""
+    let op_text = ""
+    let value_text = ""
+    let input_text = ""
+    let key_id = "id"
+    let key_category = "category"
+    let key_amount = "amount"
+    let key_ok = "ok"
+    let on_error_text = "fail"
+    let dead_letter_text = ""
+    let group_by_text = "category"
+    let saw_mode = false
+    let saw_field = false
+    let saw_op = false
+    let saw_value = false
+    let saw_input = false
+    let saw_key_id = false
+    let saw_key_category = false
+    let saw_key_amount = false
+    let saw_key_ok = false
+    let saw_on_error = false
+    let saw_dead_letter = false
+    let saw_group_by = false
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        if flag != "--mode" && flag != "--field" && flag != "--op" && flag != "--value"
+            && flag != "--input" && flag != "--key-id" && flag != "--key-category"
+            && flag != "--key-amount" && flag != "--key-ok" && flag != "--on-error"
+            && flag != "--dead-letter" && flag != "--group-by" {
+            fail Usage { detail: "unknown argument $flag" }
+        }
+        if i + 1 >= args.len() {
+            fail Usage { detail: "missing value for $flag" }
+        }
+        let val = args[i + 1].clone()
+        if flag == "--mode" {
+            if saw_mode {
+                fail Usage { detail: "duplicate flag --mode" }
+            }
+            saw_mode = true
+            mode_text = val
+        } else if flag == "--field" {
+            if saw_field {
+                fail Usage { detail: "duplicate flag --field" }
+            }
+            saw_field = true
+            field_text = val
+        } else if flag == "--op" {
+            if saw_op {
+                fail Usage { detail: "duplicate flag --op" }
+            }
+            saw_op = true
+            op_text = val
+        } else if flag == "--value" {
+            if saw_value {
+                fail Usage { detail: "duplicate flag --value" }
+            }
+            saw_value = true
+            value_text = val
+        } else if flag == "--key-id" {
+            if saw_key_id {
+                fail Usage { detail: "duplicate flag --key-id" }
+            }
+            saw_key_id = true
+            key_id = val
+        } else if flag == "--key-category" {
+            if saw_key_category {
+                fail Usage { detail: "duplicate flag --key-category" }
+            }
+            saw_key_category = true
+            key_category = val
+        } else if flag == "--key-amount" {
+            if saw_key_amount {
+                fail Usage { detail: "duplicate flag --key-amount" }
+            }
+            saw_key_amount = true
+            key_amount = val
+        } else if flag == "--key-ok" {
+            if saw_key_ok {
+                fail Usage { detail: "duplicate flag --key-ok" }
+            }
+            saw_key_ok = true
+            key_ok = val
+        } else if flag == "--on-error" {
+            if saw_on_error {
+                fail Usage { detail: "duplicate flag --on-error" }
+            }
+            saw_on_error = true
+            on_error_text = val
+        } else if flag == "--dead-letter" {
+            if saw_dead_letter {
+                fail Usage { detail: "duplicate flag --dead-letter" }
+            }
+            saw_dead_letter = true
+            dead_letter_text = val
+        } else if flag == "--group-by" {
+            if saw_group_by {
+                fail Usage { detail: "duplicate flag --group-by" }
+            }
+            saw_group_by = true
+            group_by_text = val
+        } else {
+            if saw_input {
+                fail Usage { detail: "duplicate flag --input" }
+            }
+            saw_input = true
+            input_text = val
+        }
+        i += 2
+    }
+    if !saw_mode {
+        fail Usage { detail: "missing --mode" }
+    }
+    let mode = Mode.Summary
+    if mode_text == "summary" {
+        mode = Mode.Summary
+    } else if mode_text == "filter" {
+        mode = Mode.Filter
+    } else if mode_text == "rollup" {
+        mode = Mode.Rollup
+    } else {
+        fail Usage { detail: "invalid --mode $mode_text" }
+    }
+
+    // key mapping (A): mapped key names must be non-empty and pairwise distinct.
+    let keys = bpipe.schema.Keys { id: key_id, category: key_category, amount: key_amount, ok: key_ok }
+    if !bpipe.schema.Keys.is_valid(keys) {
+        fail Usage { detail: "mapped key names must be non-empty and distinct" }
+    }
+
+    // quarantine (B): `--on-error` and its dead-letter pairing.
+    let on_error = OnError.Fail
+    if on_error_text == "fail" {
+        on_error = OnError.Fail
+    } else if on_error_text == "quarantine" {
+        on_error = OnError.Quarantine
+    } else {
+        fail Usage { detail: "invalid --on-error $on_error_text" }
+    }
+    if on_error == OnError.Quarantine && !saw_dead_letter {
+        fail Usage { detail: "--on-error quarantine requires --dead-letter" }
+    }
+    if saw_dead_letter && on_error != OnError.Quarantine {
+        fail Usage { detail: "--dead-letter requires --on-error quarantine" }
+    }
+    if on_error == OnError.Quarantine && dead_letter_text.len() == 0 {
+        fail Usage { detail: "--dead-letter requires a non-empty path" }
+    }
+
+    // rollup (C): `--group-by` only exists for `--mode rollup`.
+    if saw_group_by && mode != Mode.Rollup {
+        fail Usage { detail: "--group-by is not allowed outside rollup mode" }
+    }
+    let group_by = bpipe.core.GroupBy.Category
+    if group_by_text == "category" {
+        group_by = bpipe.core.GroupBy.Category
+    } else if group_by_text == "ok" {
+        group_by = bpipe.core.GroupBy.Ok
+    } else {
+        fail Usage { detail: "invalid --group-by $group_by_text" }
+    }
+
+    let idle = match try bpipe.core.build_filter(bpipe.core.Field.Id, bpipe.core.Op.Eq, "") {
+        .Ok(f) => f,
+        .Err(_) => fail Usage { detail: "internal filter default" },
+    }
+    let filter = idle
+    if mode == Mode.Summary || mode == Mode.Rollup {
+        let what = if mode == Mode.Summary { "summary" } else { "rollup" }
+        if saw_field {
+            fail Usage { detail: "--field is not allowed in $what mode" }
+        }
+        if saw_op {
+            fail Usage { detail: "--op is not allowed in $what mode" }
+        }
+        if saw_value {
+            fail Usage { detail: "--value is not allowed in $what mode" }
+        }
+    } else {
+        if !saw_field {
+            fail Usage { detail: "filter mode requires --field" }
+        }
+        if !saw_value {
+            fail Usage { detail: "filter mode requires --value" }
+        }
+        let field = match field_text {
+            "id" => bpipe.core.Field.Id,
+            "category" => bpipe.core.Field.Category,
+            "amount" => bpipe.core.Field.Amount,
+            "ok" => bpipe.core.Field.Ok,
+            _ => fail Usage { detail: "invalid --field $field_text" },
+        }
+        let op_text_final = if saw_op { op_text } else { "eq" }
+        let op = match op_text_final {
+            "eq" => bpipe.core.Op.Eq,
+            "ne" => bpipe.core.Op.Ne,
+            "gt" => bpipe.core.Op.Gt,
+            "lt" => bpipe.core.Op.Lt,
+            "gte" => bpipe.core.Op.Gte,
+            "lte" => bpipe.core.Op.Lte,
+            _ => fail Usage { detail: "invalid --op $op_text_final" },
+        }
+        filter = match try bpipe.core.build_filter(field, op, value_text) {
+            .Ok(f) => f,
+            .Err(e) => {
+                let why = match e {
+                    bpipe.core.FilterError.BadOperator => "operator is not valid for this field type",
+                    bpipe.core.FilterError.BadBool => "--value for the boolean field 'ok' must be true or false",
+                    bpipe.core.FilterError.BadAmount => "--value for the numeric field 'amount' is not a fixed-point decimal",
+                }
+                fail Usage { detail: why }
+            },
+        }
+    }
+    let stdin_source = !saw_input || input_text == "-"
+    Config {
+        mode: mode,
+        filter: filter,
+        input: input_text,
+        from_stdin: stdin_source,
+        keys: keys,
+        on_error: on_error,
+        dead_letter: dead_letter_text,
+        group_by: group_by,
+    }
+}
+
+priv fn dispatch() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let args = std.os.args()
+    let cfg = match try parse_cli(args) {
+        .Ok(c) => c,
+        .Err(u) => return report(EXIT_USAGE, "INVALID_USAGE", u.detail),
+    }
+    let st = State { summary: bpipe.core.Summary.new(), rollup: bpipe.core.Rollup.new() }
+    let dlbuf = std.bytes.Bytes.with_capacity(256)
+    let dl_on = cfg.on_error == OnError.Quarantine
+    if !dl_on {
+        let dl = std.os.from_raw(STDIN_FD)
+        let code = run_lane(cfg, mut st, dl, dl_on, mut dlbuf)
+        let _raw = std.os.into_raw(move dl)
+        return code
+    }
+    // quarantine (B): the dead-letter file is opened before the first row is read, so an unwritable
+    // path or a directory fails fast with exit 3 instead of mid-stream.
+    let dl = match try std.sys.Fs.open(cfg.dead_letter, std.sys.OpenHow.Truncate) {
+        .Ok(f) => f,
+        .Err(_) => return report(EXIT_IO, "IO_ERROR", "cannot write ${cfg.dead_letter}"),
+    }
+    let code = run_lane(cfg, mut st, dl, dl_on, mut dlbuf)
+    std.sys.Fs.close_quiet(move dl)
+    code
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
+    match try std.sys.ignore_sigpipe_scoped() {
+        .Ok(guard) => {
+            defer std.sys.SigpipeGuard.restore(move guard)
+            dispatch()
+        },
+        .Err(_) => dispatch(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// inline unit tests for the CLI grammar (pure: `parse_cli` has no effects)
+// ---------------------------------------------------------------------------------------
+
+priv fn usage_detail(args: Vec<str>) -> Option<str> {
+    match try parse_cli(args) {
+        .Ok(_) => .None,
+        .Err(u) => .Some(u.detail),
+    }
+}
+
+test "summary mode accepts a bare mode flag" {
+    let cfg = parse_cli(["--mode", "summary"])?
+    assert cfg.mode == Mode.Summary
+    assert cfg.from_stdin
+}
+
+test "summary mode refuses stray filter flags" {
+    let stray_field = usage_detail(["--mode", "summary", "--field", "id"])
+    assert stray_field.is_some()
+    assert usage_detail(["--mode", "summary", "--value", "x"]).is_some()
+    assert usage_detail(["--mode", "summary", "--op", "eq"]).is_some()
+}
+
+test "filter mode requires field and value" {
+    assert usage_detail(["--mode", "filter"]).is_some()
+    assert usage_detail(["--mode", "filter", "--field", "id"]).is_some()
+    let cfg = parse_cli(["--mode", "filter", "--field", "amount", "--value", "0.10"])?
+    assert cfg.mode == Mode.Filter
+    assert cfg.from_stdin
+}
+
+test "unknown flag, missing value and bad operator are refused" {
+    assert usage_detail(["--mode", "summary", "--bogus", "1"]).is_some()
+    assert usage_detail(["--mode"]).is_some()
+    assert usage_detail(["--mode", "filter", "--field", "id", "--op", "gt", "--value", "x"]).is_some()
+    assert usage_detail(["--mode", "filter", "--field", "ok", "--value", "1"]).is_some()
+    assert usage_detail(["--mode", "filter", "--field", "amount", "--value", "1e2"]).is_some()
+}
+
+test "input flag switches away from stdin" {
+    let cfg = parse_cli(["--mode", "summary", "--input", "some/path.ndjson"])?
+    assert !cfg.from_stdin
+    let dash = parse_cli(["--mode", "summary", "--input", "-"])?
+    assert dash.from_stdin
+}

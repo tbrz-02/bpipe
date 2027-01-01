@@ -1,0 +1,561 @@
+namespace bpipe.core
+
+// bpipe — pure filter predicate, checked accumulator and canonical record writers.
+// ZERO effects: no host services (stdio, filesystem, network), no clock, no randomness (D5, D6).
+
+/// The four addressable fields of a record (§4).
+@derive(Copy, Eq, Show)
+pub enum Field {
+    Id,
+    Category,
+    Amount,
+    Ok,
+}
+
+/// The six comparison operators (§4).
+@derive(Copy, Eq, Show)
+pub enum Op {
+    Eq,
+    Ne,
+    Gt,
+    Lt,
+    Gte,
+    Lte,
+}
+
+/// A fully validated filter. Only the members that the field type uses are meaningful.
+pub struct Filter {
+    field: Field,
+    op: Op,
+    value_minor: i64,
+    value_text: str,
+    value_bool: bool,
+}
+
+/// Why a `--value` is not acceptable for a field type.
+@derive(Copy, Eq, Show)
+pub enum FilterError {
+    BadBool,
+    BadAmount,
+    BadOperator,
+}
+
+/// Running summary (§5). `bad_count` counts valid rows with `"ok": false` (D4) — never
+/// malformed rows, because a malformed row aborts with exit 4 before it is counted.
+@derive(Copy, Eq, Show)
+pub struct Summary {
+    rows: u64,
+    sum_minor: i64,
+    ok_count: u64,
+    bad_count: u64,
+    /// quarantine (B): rows diverted to the dead-letter file. Never surfaces in the v2 line.
+    quarantined: u64,
+}
+
+pub fn Summary.new() -> Summary {
+    Summary { rows: 0, sum_minor: 0, ok_count: 0, bad_count: 0, quarantined: 0 }
+}
+
+/// quarantine (B): one row was diverted to `--dead-letter` instead of aborting the stream.
+pub fn note_quarantine(s: Summary) -> Summary {
+    Summary {
+        rows: s.rows,
+        sum_minor: s.sum_minor,
+        ok_count: s.ok_count,
+        bad_count: s.bad_count,
+        quarantined: s.quarantined + 1,
+    }
+}
+
+priv fn Summary.rows_of(s: Summary) -> u64 {
+    s.rows
+}
+
+priv fn Summary.sum_of(s: Summary) -> i64 {
+    s.sum_minor
+}
+
+priv fn Summary.ok_of(s: Summary) -> u64 {
+    s.ok_count
+}
+
+priv fn Summary.bad_of(s: Summary) -> u64 {
+    s.bad_count
+}
+
+priv fn amount_value(value: str) -> i64 fails { FilterError } {
+    try {
+        bpipe.schema.parse_amount(value)?
+    } catch {
+        bpipe.schema.SchemaError { .. } => fail FilterError.BadAmount,
+    }
+}
+
+/// Build a validated filter from already-parsed CLI pieces (§4 operator/type matrix).
+pub fn build_filter(field: Field, op: Op, value: str) -> Filter fails { FilterError } {
+    if field == Field.Amount {
+        Filter {
+            field: field,
+            op: op,
+            value_minor: amount_value(value)?,
+            value_text: "",
+            value_bool: false,
+        }
+    } else if field == Field.Ok {
+        if op != Op.Eq && op != Op.Ne {
+            fail FilterError.BadOperator
+        }
+        let bit = false
+        if value == "true" {
+            bit = true
+        } else if value == "false" {
+            bit = false
+        } else {
+            fail FilterError.BadBool
+        }
+        Filter { field: field, op: op, value_minor: 0, value_text: "", value_bool: bit }
+    } else {
+        if op != Op.Eq && op != Op.Ne {
+            fail FilterError.BadOperator
+        }
+        Filter { field: field, op: op, value_minor: 0, value_text: value.clone(), value_bool: false }
+    }
+}
+
+/// Does `r` satisfy `f`? Pure predicate, no allocation.
+pub fn matches(r: bpipe.schema.Record, f: Filter) -> bool {
+    if f.field == Field.Amount {
+        compare_number(r.amount_minor, f.value_minor, f.op)
+    } else if f.field == Field.Ok {
+        if f.op == Op.Eq {
+            r.ok == f.value_bool
+        } else {
+            r.ok != f.value_bool
+        }
+    } else if f.field == Field.Id {
+        compare_text(r.id, f.value_text, f.op)
+    } else {
+        compare_text(r.category, f.value_text, f.op)
+    }
+}
+
+priv fn compare_number(left: i64, right: i64, op: Op) -> bool {
+    if op == Op.Eq {
+        left == right
+    } else if op == Op.Ne {
+        left != right
+    } else if op == Op.Gt {
+        left > right
+    } else if op == Op.Lt {
+        left < right
+    } else if op == Op.Gte {
+        left >= right
+    } else {
+        left <= right
+    }
+}
+
+priv fn compare_text(left: str, right: str, op: Op) -> bool {
+    if op == Op.Eq {
+        left == right
+    } else {
+        left != right
+    }
+}
+
+/// Fold one validated row into the running summary; checked i64 addition (D1, case 5).
+pub fn account(s: Summary, r: bpipe.schema.Record) -> Summary fails { std.Overflow } {
+    let next = Summary {
+        rows: s.rows + 1,
+        sum_minor: s.sum_minor,
+        ok_count: s.ok_count,
+        bad_count: s.bad_count,
+        quarantined: s.quarantined,
+    }
+    if r.ok {
+        next.ok_count = next.ok_count + 1
+    } else {
+        next.bad_count = next.bad_count + 1
+    }
+    next.sum_minor = std.i64.checked_add(next.sum_minor, r.amount_minor)?
+    next
+}
+
+/// Canonical filter output row (§5), keys in fixed order.
+pub fn encode_row(r: bpipe.schema.Record, mut out: std.bytes.Bytes) {
+    out.push_str("{\"id\":")
+    bpipe.schema.encode_str(r.id, mut out)
+    out.push_str(",\"category\":")
+    bpipe.schema.encode_str(r.category, mut out)
+    out.push_str(",\"amount_minor\":")
+    out.push_i64(r.amount_minor)
+    out.push_str(",\"ok\":")
+    out.push_str(if r.ok { "true" } else { "false" })
+    out.push_str("}\n")
+}
+
+/// Canonical single-line summary (§5), keys in fixed order.
+pub fn encode_summary(s: Summary, mut out: std.bytes.Bytes) {
+    out.push_str("{\"rows\":")
+    out.push_u64(s.rows)
+    out.push_str(",\"sum_minor\":")
+    out.push_i64(s.sum_minor)
+    out.push_str(",\"ok_count\":")
+    out.push_u64(s.ok_count)
+    out.push_str(",\"bad_count\":")
+    out.push_u64(s.bad_count)
+    out.push_str("}\n")
+}
+
+/// quarantine (B): summary line for `--on-error quarantine`; canonical v2 keys first, then the
+/// extra `quarantined_count` key. `--on-error fail` keeps using `encode_summary` verbatim.
+pub fn encode_summary_quarantine(s: Summary, mut out: std.bytes.Bytes) {
+    out.push_str("{\"rows\":")
+    out.push_u64(s.rows)
+    out.push_str(",\"sum_minor\":")
+    out.push_i64(s.sum_minor)
+    out.push_str(",\"ok_count\":")
+    out.push_u64(s.ok_count)
+    out.push_str(",\"bad_count\":")
+    out.push_u64(s.bad_count)
+    out.push_str(",\"quarantined_count\":")
+    out.push_u64(s.quarantined)
+    out.push_str("}\n")
+}
+
+// ---------------------------------------------------------------------------------------
+// rollup (C): bounded group-by rollup
+// ---------------------------------------------------------------------------------------
+
+/// Hard cardinality cap: the 65,537th distinct group aborts with exit 5.
+pub const MAX_GROUPS: u64 = 65536
+
+/// Which logical field forms the group key.
+@derive(Copy, Eq, Show)
+pub enum GroupBy {
+    Category,
+    Ok,
+}
+
+/// One group's checked aggregate (no owned strings: cheap to clone out of the tree map).
+@derive(Copy, Eq, Show)
+pub struct GroupAgg {
+    rows: u64,
+    sum_minor: i64,
+    ok_count: u64,
+    bad_count: u64,
+}
+
+pub fn GroupAgg.zero() -> GroupAgg {
+    GroupAgg { rows: 0, sum_minor: 0, ok_count: 0, bad_count: 0 }
+}
+
+pub fn GroupAgg.rows_of(g: GroupAgg) -> u64 {
+    g.rows
+}
+
+pub fn GroupAgg.sum_of(g: GroupAgg) -> i64 {
+    g.sum_minor
+}
+
+/// Why a rollup aborted; both are fatal (exit 5) in every `--on-error` mode.
+@derive(Copy, Eq, Show)
+pub enum RollupFault {
+    CardinalityOverflow,
+    IntegerOverflow,
+}
+
+@derive(Copy)
+pub struct RollupError {
+    fault: RollupFault,
+}
+
+pub fn RollupError.fault_of(e: RollupError) -> RollupFault {
+    e.fault
+}
+
+/// Ascending-byte-order group map (`BTreeMap` iterates in key order, so no sort step is needed).
+pub struct Rollup {
+    groups: std.BTreeMap<str, GroupAgg>,
+}
+
+pub fn Rollup.new() -> Rollup {
+    Rollup { groups: std.BTreeMap.new<str, GroupAgg>() }
+}
+
+pub fn Rollup.len(r: Rollup) -> u64 {
+    std.BTreeMap.len(r.groups)
+}
+
+/// The group key for `r`. Strings are owned; `ok` renders as the canonical `true`/`false`.
+pub fn group_key(r: bpipe.schema.Record, by: GroupBy) -> str {
+    if by == GroupBy.Category {
+        r.category.clone()
+    } else if r.ok {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+/// Fold one record into its group. Checked `i64` addition, hard 65,536 group cap.
+pub fn rollup_add(mut roll: Rollup, r: bpipe.schema.Record, by: GroupBy) -> u64 fails { RollupError } {
+    let key = group_key(r, by)
+    let base = match std.BTreeMap.get_cloned(roll.groups, key.clone()) {
+        .Some(g) => g,
+        .None => {
+            if std.BTreeMap.len(roll.groups) >= MAX_GROUPS {
+                fail RollupError { fault: .CardinalityOverflow }
+            }
+            GroupAgg.zero()
+        },
+    }
+    let next_sum = match try std.i64.checked_add(base.sum_minor, r.amount_minor) {
+        .Ok(v) => v,
+        .Err(_) => fail RollupError { fault: .IntegerOverflow },
+    }
+    let acc = GroupAgg {
+        rows: base.rows + 1,
+        sum_minor: next_sum,
+        ok_count: if r.ok { base.ok_count + 1 } else { base.ok_count },
+        bad_count: if r.ok { base.bad_count } else { base.bad_count + 1 },
+    }
+    std.BTreeMap.insert(mut roll.groups, move key, move acc)
+    0
+}
+
+/// One rendered rollup line, in ascending group-key byte order.
+pub fn encode_group(key: str, g: GroupAgg, mut out: std.bytes.Bytes) {
+    out.push_str("{\"group\":")
+    bpipe.schema.encode_str(key, mut out)
+    out.push_str(",\"rows\":")
+    out.push_u64(g.rows)
+    out.push_str(",\"sum_minor\":")
+    out.push_i64(g.sum_minor)
+    out.push_str(",\"ok_count\":")
+    out.push_u64(g.ok_count)
+    out.push_str(",\"bad_count\":")
+    out.push_u64(g.bad_count)
+    out.push_str("}\n")
+}
+
+/// Render every group as one compact NDJSON line, ascending byte order of the group key.
+/// `BTreeMap.keys_cloned` already yields sorted keys, so this is a straight walk (no sort pass,
+/// no second buffer): the caller streams the resulting bytes out and drops them.
+pub fn encode_rollup(roll: Rollup, mut out: std.bytes.Bytes) {
+    let keys = std.BTreeMap.keys_cloned(roll.groups)
+    let n = std.Vec.len(keys)
+    let i: u64 = 0
+    while i < n {
+        let key = std.Vec.get(keys, i) ?? ""
+        let agg = std.BTreeMap.get_cloned(roll.groups, key.clone()) ?? GroupAgg.zero()
+        encode_group(key, agg, mut out)
+        i += 1
+    }
+}
+
+/// Canonical single-line error record for stderr (§5); the shell adds the newline.
+pub fn encode_error(code: str, detail: str, mut out: std.bytes.Bytes) {
+    out.push_str("{\"error\":")
+    bpipe.schema.encode_str(code, mut out)
+    out.push_str(",\"detail\":")
+    bpipe.schema.encode_str(detail, mut out)
+    out.push_str("}")
+}
+
+// ---------------------------------------------------------------------------------------
+// inline unit tests (pure: no provide, no effects)
+// ---------------------------------------------------------------------------------------
+
+priv fn sample_record() -> bpipe.schema.Record {
+    bpipe.schema.Record { id: "r1", category: "ops", amount_minor: 10, ok: true }
+}
+
+priv fn filter_error(field: Field, op: Op, value: str) -> Option<FilterError> {
+    match try build_filter(field, op, value) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn overflowed(s: Summary, r: bpipe.schema.Record) -> bool {
+    match try account(s, r) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+test "summary counts rows, ok and bad exactly once" {
+    let s = Summary.new()
+    let a = account(s, sample_record())?
+    let b = account(a, bpipe.schema.Record { id: "r2", category: "dev", amount_minor: -305, ok: false })?
+    assert b.rows_of() == 2
+    assert b.sum_of() == -295
+    assert b.ok_of() == 1
+    assert b.bad_of() == 1
+}
+
+test "summary addition is exact for sub-cent drift" {
+    let s = Summary.new()
+    let a = account(s, bpipe.schema.Record { id: "a", category: "c", amount_minor: 10, ok: true })?
+    let b = account(a, bpipe.schema.Record { id: "b", category: "c", amount_minor: 20, ok: true })?
+    assert b.sum_of() == 30
+    let out = std.bytes.Bytes.with_capacity(64)
+    encode_summary(b, mut out)
+    assert out.to_str()? == "{\"rows\":2,\"sum_minor\":30,\"ok_count\":2,\"bad_count\":0}\n"
+}
+
+test "checked addition reports overflow instead of wrapping" {
+    let s = Summary { rows: 0, sum_minor: std.i64.MAX, ok_count: 0, bad_count: 0, quarantined: 0 }
+    assert overflowed(s, bpipe.schema.Record { id: "h", category: "c", amount_minor: 1, ok: true })
+    let below = Summary { rows: 0, sum_minor: std.i64.MIN, ok_count: 0, bad_count: 0, quarantined: 0 }
+    assert overflowed(below, bpipe.schema.Record { id: "l", category: "c", amount_minor: -1, ok: true })
+}
+
+test "numeric predicates cover all six operators" {
+    let r = bpipe.schema.Record { id: "a", category: "c", amount_minor: -5, ok: false }
+    assert matches(r, build_filter(Field.Amount, Op.Eq, "-0.05")?)
+    assert !matches(r, build_filter(Field.Amount, Op.Ne, "-0.05")?)
+    assert matches(r, build_filter(Field.Amount, Op.Gt, "-5")?)
+    assert matches(r, build_filter(Field.Amount, Op.Lt, "-0.04")?)
+    assert matches(r, build_filter(Field.Amount, Op.Gte, "-0.05")?)
+    assert matches(r, build_filter(Field.Amount, Op.Lte, "-0.05")?)
+}
+
+test "text and boolean predicates only accept eq and ne" {
+    let r = sample_record()
+    assert matches(r, build_filter(Field.Category, Op.Eq, "ops")?)
+    assert matches(r, build_filter(Field.Id, Op.Ne, "r2")?)
+    assert matches(r, build_filter(Field.Ok, Op.Eq, "true")?)
+    assert !matches(r, build_filter(Field.Ok, Op.Eq, "false")?)
+    assert !matches(r, build_filter(Field.Id, Op.Eq, "r2")?)
+}
+
+test "invalid operator and value combinations are refused" {
+    assert filter_error(Field.Category, Op.Gt, "ops") == .Some(FilterError.BadOperator)
+    assert filter_error(Field.Id, Op.Gte, "r1") == .Some(FilterError.BadOperator)
+    assert filter_error(Field.Ok, Op.Lt, "true") == .Some(FilterError.BadOperator)
+    assert filter_error(Field.Ok, Op.Eq, "1") == .Some(FilterError.BadBool)
+    assert filter_error(Field.Amount, Op.Eq, "1e2") == .Some(FilterError.BadAmount)
+    assert filter_error(Field.Amount, Op.Eq, "1.234") == .Some(FilterError.BadAmount)
+    assert filter_error(Field.Amount, Op.Gt, "0.10") == .None
+}
+
+test "row encoding is canonical and deterministic" {
+    let out = std.bytes.Bytes.with_capacity(64)
+    encode_row(sample_record(), mut out)
+    assert out.to_str()? == "{\"id\":\"r1\",\"category\":\"ops\",\"amount_minor\":10,\"ok\":true}\n"
+}
+
+test "error encoding is a single JSON line" {
+    let out = std.bytes.Bytes.with_capacity(64)
+    encode_error("MALFORMED_JSON", "line 2: trailing data after the object", mut out)
+    let s = out.to_str()?
+    assert s.starts_with("{\"error\":\"MALFORMED_JSON\",\"detail\":\"line 2: ")
+    assert s.ends_with("\"}")
+}
+
+// ---------------------------------------------------------------------------------------
+// fuzz / property targets (`blood test --fuzz`): ordering laws and checked accumulation.
+// ---------------------------------------------------------------------------------------
+
+/// The six numeric operators must stay a total order: exactly one of lt/eq/gt, with
+/// gte == gt||eq, lte == lt||eq and ne == !eq for every pair.
+test "fuzz numeric operators form a total order" (seed: u64, mut t: std.Tape) {
+    let left = t.int_span(-1000000000, 1000000000)
+    let right = t.int_span(-1000000000, 1000000000)
+    let lt = compare_number(left, right, Op.Lt)
+    let eq = compare_number(left, right, Op.Eq)
+    let gt = compare_number(left, right, Op.Gt)
+    let gte = compare_number(left, right, Op.Gte)
+    let lte = compare_number(left, right, Op.Lte)
+    let ne = compare_number(left, right, Op.Ne)
+    assert !(lt && eq)
+    assert !(lt && gt)
+    assert !(eq && gt)
+    assert lt || eq || gt
+    assert gte == (gt || eq)
+    assert lte == (lt || eq)
+    assert ne == !eq
+}
+
+/// Checked accumulation either returns the exact sum or reports overflow — it never wraps.
+priv fn accumulates_exactly(base: i64, delta: i64, ok: bool) -> bool {
+    let s = Summary { rows: 0, sum_minor: base, ok_count: 0, bad_count: 0, quarantined: 0 }
+    let rec = bpipe.schema.Record { id: "f", category: "f", amount_minor: delta, ok: ok }
+    match try account(s, rec) {
+        .Ok(next) => next.sum_minor == base + delta,
+        .Err(_) => (delta > 0 && base > std.i64.MAX - delta) || (delta < 0 && base < std.i64.MIN - delta),
+    }
+}
+
+test "fuzz checked accumulation never wraps" (seed: u64, mut t: std.Tape) {
+    let base = t.int_span(std.i64.MIN, std.i64.MAX)
+    let delta = t.int_span(-3, 3)
+    let flag = t.bool()
+    assert accumulates_exactly(base, delta, flag)
+}
+
+// ---------------------------------------------------------------------------------------
+// feature unit tests (pure)
+// ---------------------------------------------------------------------------------------
+
+priv fn rec_of(category: str, amount: i64, ok: bool) -> bpipe.schema.Record {
+    bpipe.schema.Record { id: "r", category: category.clone(), amount_minor: amount, ok: ok }
+}
+
+priv fn group_name(i: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(8)
+    b.push_str("g")
+    b.push_u64(i)
+    b.into_str_lossy()
+}
+
+priv fn rollup_fault(mut roll: Rollup, r: bpipe.schema.Record) -> Option<RollupFault> {
+    match try rollup_add(mut roll, r, GroupBy.Category) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.fault_of()),
+    }
+}
+
+test "rollup aborts at the 65536 group cap with CARDINALITY_OVERFLOW" {
+    let roll = Rollup.new()
+    let i: u64 = 0
+    while i < MAX_GROUPS {
+        let _n = rollup_add(mut roll, rec_of(group_name(i), 1, true), GroupBy.Category)?
+        i += 1
+    }
+    assert Rollup.len(roll) == MAX_GROUPS
+    assert rollup_fault(mut roll, rec_of("one-too-many", 1, true)) == .Some(RollupFault.CardinalityOverflow)
+}
+
+test "rollup aborts with INTEGER_OVERFLOW instead of wrapping" {
+    let roll = Rollup.new()
+    let _a = rollup_add(mut roll, rec_of("a", std.i64.MAX, true), GroupBy.Category)?
+    assert rollup_fault(mut roll, rec_of("a", 1, true)) == .Some(RollupFault.IntegerOverflow)
+}
+
+test "rollup encodes groups in ascending key order" {
+    let roll = Rollup.new()
+    let _1 = rollup_add(mut roll, rec_of("beta", 250, true), GroupBy.Category)?
+    let _2 = rollup_add(mut roll, rec_of("alpha", -100, false), GroupBy.Category)?
+    let _3 = rollup_add(mut roll, rec_of("beta", 50, false), GroupBy.Category)?
+    let out = std.bytes.Bytes.with_capacity(256)
+    encode_rollup(roll, mut out)
+    let got = out.into_str_lossy()
+    let a = "{\"group\":\"alpha\",\"rows\":1,\"sum_minor\":-100,\"ok_count\":0,\"bad_count\":1}\n"
+    let b = "{\"group\":\"beta\",\"rows\":2,\"sum_minor\":300,\"ok_count\":1,\"bad_count\":1}\n"
+    let want = "${a}${b}"
+    assert got == want
+}
+
+test "quarantine counter never enters the v2 summary line" {
+    let s = note_quarantine(Summary.new())
+    let plain = std.bytes.Bytes.with_capacity(128)
+    encode_summary(s, mut plain)
+    assert plain.into_str_lossy() == "{\"rows\":0,\"sum_minor\":0,\"ok_count\":0,\"bad_count\":0}\n"
+    let q = std.bytes.Bytes.with_capacity(128)
+    encode_summary_quarantine(s, mut q)
+    assert q.into_str_lossy()
+        == "{\"rows\":0,\"sum_minor\":0,\"ok_count\":0,\"bad_count\":0,\"quarantined_count\":1}\n"
+}

@@ -1,0 +1,48 @@
+name: locate-project
+description: >
+  Locate the bpipe project root. The published v0.0.1 tree nests the project
+  under bpipe/ (package.blood, main.blood, verify.sh) while this overlay's
+  .github/ directory must sit at the git repository root for GitHub Actions
+  to discover it. This action makes every workflow work in both layouts:
+  a flattened repository (package.blood at the root) and the as-published
+  nested tree (bpipe/package.blood).
+
+outputs:
+  project-dir:
+    description: "Project root relative to the repository root ('.' or 'bpipe')."
+    value: ${{ steps.locate.outputs.project-dir }}
+
+runs:
+  using: composite
+  steps:
+    - name: Detect project root
+      id: locate
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ -f "package.blood" ]; then
+          dir="."
+        elif [ -f "bpipe/package.blood" ]; then
+          dir="bpipe"
+        else
+          echo "::error::no package.blood at repository root or under bpipe/ - unexpected layout"
+          ls -la
+          exit 1
+        fi
+        echo "project-dir=$dir" >> "$GITHUB_OUTPUT"
+        echo "project-dir=$dir"
+        missing=0
+        for required in package.blood main.blood verify.sh .oracle.sha256 src/schema.blood src/core.blood tests/ref_oracle.py tests/run_suite.sh tests/smoke_v3.sh; do
+          if [ ! -f "$dir/$required" ]; then
+            echo "::error::required project file missing: $dir/$required"
+            missing=1
+          fi
+        done
+        if [ "$missing" -ne 0 ]; then
+          exit 1
+        fi
+        {
+          echo "### bpipe project root"
+          echo ""
+          echo "- project-dir: \`$dir\`"
+        } >> "$GITHUB_STEP_SUMMARY"
